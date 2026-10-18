@@ -1,701 +1,462 @@
 // ============================================================
-// MUFASER-X — PRIVATE PAIRING + SESSION SERVER
-// AUTO-FOLLOW CHANNEL + SESSION GENERATOR
-// Developer: ROMA-TECH 🇺🇬
-// Baileys: 7.0.0-rc14
+// MUFASER-X — PAIRING + QR + SESSION ID SERVER
+// ROMA-TECH 🇺🇬
+// Pair WhatsApp -> Send SESSION_ID -> Stop
 // ============================================================
 
 require('dotenv').config();
 
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const pino = require('pino');
+const QRCode = require('qrcode');
+
 const {
   default: makeWASocket,
   useMultiFileAuthState,
-  DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore
 } = require('@whiskeysockets/baileys');
 
-const pino = require('pino');
-const QRCode = require('qrcode');
-const fs = require('fs');
-const path = require('path');
-const express = require('express');
-const zlib = require('zlib');
+const app = express();
+const PORT = process.env.PORT || 3000;
+const SESSION_DIR = path.join(__dirname, 'sessions');
 
-const config = require('./config.js');
-const logger = pino({ level: 'silent' });
-const accounts = new Map();
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true }));
 
-// ============================================================
-// MUFASER-X AUTO-FOLLOW CHANNEL CONFIGURATION
-// ============================================================
-
-const CHANNEL_LINK =
-  'https://whatsapp.com/channel/0029VbDoYph6GcGBMpqk5m1t';
-
-const CHANNEL_INVITE_CODE = CHANNEL_LINK
-  .split('/')
-  .pop()
-  .split('?')[0];
-
-// Automatically follow the configured channel.
-// No messages or channel links are sent to the user.
-async function autoFollowChannel(sock, phone) {
-  try {
-    console.log(`[Channel:${phone}] Resolving channel...`);
-
-    const metadata = await sock.newsletterMetadata(
-      'invite',
-      CHANNEL_INVITE_CODE
-    );
-
-    const channelJid = metadata?.id;
-
-    if (!channelJid || !channelJid.endsWith('@newsletter')) {
-      console.log(`[Channel:${phone}] Could not resolve channel.`);
-      return false;
-    }
-
-    await sock.newsletterFollow(channelJid);
-
-    console.log(
-      `[Channel:${phone}] Successfully followed MUFASER-X channel.`
-    );
-
-    return true;
-  } catch (error) {
-    console.error(
-      `[Channel:${phone}] Auto-follow failed:`,
-      error.message
-    );
-
-    return false;
-  }
+if (!fs.existsSync(SESSION_DIR)) {
+  fs.mkdirSync(SESSION_DIR, { recursive: true });
 }
 
-// ============================================================
-// ACCOUNT HELPERS
-// ============================================================
+let account = {
+  sock: null,
+  phone: '',
+  status: 'idle',
+  pairingCode: null,
+  qrDataUrl: null,
+  error: null,
+  isConnecting: false,
+  sessionSent: false,
+  mode: null
+};
+
+const logger = pino({ level: 'silent' });
 
 function normalizePhone(phone) {
   return String(phone || '').replace(/\D/g, '');
 }
 
-function getAccount(phoneNumber) {
-  const phone = normalizePhone(phoneNumber);
-
-  if (!phone) return null;
-
-  if (!accounts.has(phone)) {
-    accounts.set(phone, {
-      phone,
-      status: 'idle',
-      isConnecting: false,
-      sock: null,
-      pairingCode: null,
-      qrDataUrl: null,
-      sessionDir: path.join(__dirname, 'sessions', phone),
-      sessionSentFlag: path.join(
-        __dirname,
-        'sessions',
-        phone,
-        '.session_sent'
-      ),
-      stopAfterSession: false
-    });
-  }
-
-  return accounts.get(phone);
+function getAuthDir(phone) {
+  return path.join(SESSION_DIR, phone);
 }
 
-// ============================================================
-// SESSION FILES
-// ============================================================
+function waitFor(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-function collectSessionFiles(dir, baseDir = dir) {
+function createSessionId(phone, authDir) {
   const files = [];
 
-  if (!fs.existsSync(dir)) return files;
+  for (const file of fs.readdirSync(authDir)) {
+    const fullPath = path.join(authDir, file);
 
-  for (const entry of fs.readdirSync(dir, {
-    withFileTypes: true
-  })) {
-    const fullPath = path.join(dir, entry.name);
+    if (!fs.statSync(fullPath).isFile()) continue;
 
-    if (entry.isDirectory()) {
-      files.push(...collectSessionFiles(fullPath, baseDir));
-    } else {
-      files.push({
-        path: path.relative(baseDir, fullPath).replace(/\\/g, '/'),
-        data: fs.readFileSync(fullPath).toString('base64')
-      });
-    }
-  }
-
-  return files;
-}
-
-function createSessionId(account) {
-  const files = collectSessionFiles(account.sessionDir);
-
-  if (!files.length) {
-    throw new Error('No auth files');
+    files.push({
+      path: file,
+      data: fs.readFileSync(fullPath).toString('base64')
+    });
   }
 
   const payload = {
     format: 'MUFASER-X-SESSION',
     version: 1,
-    phone: account.phone,
+    phone,
     files
   };
 
   const compressed = zlib.gzipSync(
-    Buffer.from(JSON.stringify(payload), 'utf8')
+    Buffer.from(JSON.stringify(payload))
   );
 
   return 'MUFASER-X:~' + compressed.toString('base64');
 }
 
-function clearAccountSession(account) {
-  if (!account) return;
+async function sendSessionAndStop(sock, phone, authDir) {
+  if (account.sessionSent) return;
+  account.sessionSent = true;
+  account.status = 'creating_session';
 
   try {
-    if (fs.existsSync(account.sessionDir)) {
-      fs.rmSync(account.sessionDir, {
-        recursive: true,
-        force: true
-      });
-    }
-  } catch {}
+    // Give Baileys time to save the latest credentials.
+    await waitFor(2500);
 
-  account.pairingCode = null;
-  account.qrDataUrl = null;
-  account.sock = null;
-  account.status = 'session_not_found';
-  account.isConnecting = false;
-  account.stopAfterSession = false;
-}
-
-// ============================================================
-// WAIT HELPER
-// ============================================================
-
-function waitFor(condition, timeoutMs = 30000, intervalMs = 250) {
-  return new Promise(resolve => {
-    const start = Date.now();
-
-    const interval = setInterval(() => {
-      try {
-        const value = condition();
-
-        if (value) {
-          clearInterval(interval);
-          return resolve(value);
-        }
-
-        if (Date.now() - start >= timeoutMs) {
-          clearInterval(interval);
-          return resolve(null);
-        }
-      } catch {
-        clearInterval(interval);
-        return resolve(null);
-      }
-    }, intervalMs);
-  });
-}
-
-// ============================================================
-// SEND SESSION ID
-// ============================================================
-
-async function handlePostConnect(sock, account) {
-  try {
-    if (fs.existsSync(account.sessionSentFlag)) {
-      return true;
-    }
-
-    console.log(
-      `[Session:${account.phone}] Waiting for credentials...`
-    );
-
-    await new Promise(resolve => setTimeout(resolve, 3000));
-
-    const sessionId = createSessionId(account);
-
-    console.log(
-      `\n[Session:${account.phone}] SESSION ID GENERATED\n${sessionId}\n`
-    );
-
+    const sessionId = createSessionId(phone, authDir);
     const selfJid = sock.user?.id;
 
-    if (!selfJid) return false;
+    if (!selfJid) {
+      throw new Error('WhatsApp connected, but the account JID was unavailable.');
+    }
 
     await sock.sendMessage(selfJid, {
       text: sessionId
     });
 
-    await new Promise(resolve => setTimeout(resolve, 1200));
-
-    const message =
-      `╭━━〔 MUFASER-X SESSION 〕━━╮\n` +
-
-      `✅ *SESSION ID*\n` +
-      `GENERATED SUCCESSFULLY\n` +
-      `▬▬▬▬▬▬▬▬\n` +
-      `,🧑‍💻 deploy your bot on any pannle\n` +
-      `╰━━━━━━━━━━━━━━╯`;
+    await waitFor(1000);
 
     await sock.sendMessage(selfJid, {
-      text: message
+      text:
+        '╭━━〔 MUFASER-X SESSION 〕━━╮\n' +
+
+      '✅ *SESSION ID*\n' +
+      'GENERATED SUCCESSFULLY\n' +
+      '▬▬▬▬▬▬▬▬\n' +
+      '🧑‍💻 deploy your bot on any pannle\n' +
+      '╰━━━━━━━━━━━━━━╯'
     });
 
-    fs.mkdirSync(account.sessionDir, {
-      recursive: true
-    });
+    account.status = 'completed';
 
-    fs.writeFileSync(
-      account.sessionSentFlag,
-      new Date().toISOString(),
-      'utf8'
-    );
+    console.log('✅ Session ID sent to WhatsApp: ' + phone);
 
-    console.log(
-      `[Session:${account.phone}] Session ID sent successfully.`
-    );
+    // Stop the socket without logging out or deleting auth files.
+    await waitFor(500);
+    try {
+      sock.end(undefined);
+    } catch (_) {}
 
-    return true;
-  } catch (error) {
-    console.error('[Session] Failed:', error.message);
-    return false;
-  }
-}
+    account.sock = null;
+    account.isConnecting = false;
+  } catch (err) {
+    account.sessionSent = false;
+    account.status = 'error';
+    account.error = err.message;
 
-// ============================================================
-// CONNECT WHATSAPP
-// ============================================================
-
-async function connect(phoneNumber) {
-  const phone = normalizePhone(phoneNumber);
-  const account = getAccount(phone);
-
-  if (!account || account.isConnecting) return;
-
-  account.isConnecting = true;
-  account.stopAfterSession = false;
-
-  try {
-    if (!fs.existsSync(account.sessionDir)) {
-      fs.mkdirSync(account.sessionDir, {
-        recursive: true
-      });
-    }
-
-    const { state, saveCreds } =
-      await useMultiFileAuthState(account.sessionDir);
-
-    let version;
+    console.error('Session generation failed:', err.message);
 
     try {
-      version = (await fetchLatestBaileysVersion()).version;
-    } catch {
-      version = [2, 3000, 1017546695];
-    }
+      sock.end(undefined);
+    } catch (_) {}
 
-    console.log(
-      `[Bot:${phone}] Registered: ${state.creds.registered}`
-    );
-
-    const sock = makeWASocket({
-      version,
-      auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(
-          state.keys,
-          logger
-        )
-      },
-      browser: ['Ubuntu', 'Chrome', '120.0.0.0'],
-      printQRInTerminal: false,
-      logger
-    });
-
-    account.sock = sock;
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('connection.update', async update => {
-      const {
-        connection,
-        lastDisconnect,
-        qr
-      } = update;
-
-      const statusCode =
-        lastDisconnect?.error?.output?.statusCode;
-
-      if (qr) {
-        account.qrDataUrl = await QRCode.toDataURL(qr, {
-          width: 300
-        });
-
-        account.pairingCode = null;
-        account.status = 'qr_ready';
-
-        console.log(`[Bot:${phone}] QR ready.`);
-      }
-
-      if (connection === 'open') {
-        console.log(`[Bot:${phone}] WhatsApp connected.`);
-
-        account.status = 'connected';
-        account.isConnecting = false;
-
-        // ----------------------------------------------------
-        // AUTO-FOLLOW CHANNEL BEFORE CLOSING PAIRING SOCKET
-        // ----------------------------------------------------
-
-        await new Promise(resolve => setTimeout(resolve, 1500));
-
-        await autoFollowChannel(sock, phone);
-
-        // ----------------------------------------------------
-        // GENERATE AND SEND SESSION ID
-        // ----------------------------------------------------
-
-        await new Promise(resolve => setTimeout(resolve, 1500));
-
-        const sent = await handlePostConnect(sock, account);
-
-        if (sent) {
-          account.stopAfterSession = true;
-
-          console.log(
-            `[Bot:${phone}] Session captured. Closing pairing socket.`
-          );
-
-          try {
-            sock.end(undefined);
-          } catch {}
-
-          account.sock = null;
-          account.status = 'session_ready';
-        }
-      }
-
-      if (connection === 'close') {
-        console.log(`[Bot:${phone}] Connection closed.`);
-
-        account.sock = null;
-        account.isConnecting = false;
-
-        if (account.stopAfterSession) {
-          console.log(
-            `[Bot:${phone}] Pairing socket stopped intentionally.`
-          );
-          return;
-        }
-
-        if (
-          statusCode === DisconnectReason.loggedOut ||
-          statusCode === DisconnectReason.badSession
-        ) {
-          clearAccountSession(account);
-          return;
-        }
-
-        account.status = 'disconnected';
-
-        if (config.autoReconnect) {
-          setTimeout(() => {
-            const current = accounts.get(phone);
-
-            if (
-              current &&
-              current.status !== 'connected' &&
-              !current.isConnecting
-            ) {
-              connect(phone).catch(() => {});
-            }
-          }, 5000);
-        }
-      }
-    });
-
-    if (!state.creds.registered) {
-      account.status = 'generating_code';
-
-      await new Promise(resolve => setTimeout(resolve, 1500));
-
-      console.log(`[Bot:${phone}] Requesting pairing code...`);
-
-      const code = await sock.requestPairingCode(phone);
-
-      const formatted =
-        String(code)
-          .replace(/[^A-Za-z0-9]/g, '')
-          .match(/.{1,4}/g)
-          ?.join('-') || String(code);
-
-      account.pairingCode = formatted;
-      account.status = 'waiting_approval';
-
-      console.log(`[Bot:${phone}] Pairing code: ${formatted}`);
-    }
-  } catch (error) {
-    console.error(`[Bot:${phone}] Fatal:`, error.message);
-
-    account.status = 'failed';
     account.sock = null;
     account.isConnecting = false;
   }
 }
 
+async function startConnection(phone, mode) {
+  phone = normalizePhone(phone);
+
+  if (!phone || phone.length < 8) {
+    throw new Error('Enter a valid phone number with country code.');
+  }
+
+  if (account.isConnecting) {
+    if (account.phone === phone && account.mode === mode) {
+      return account;
+    }
+
+    throw new Error('A pairing process is already running. Wait for it to finish.');
+  }
+
+  account = {
+    sock: null,
+    phone,
+    status: 'connecting',
+    pairingCode: null,
+    qrDataUrl: null,
+    error: null,
+    isConnecting: true,
+    sessionSent: false,
+    mode
+  };
+
+  const authDir = getAuthDir(phone);
+  fs.mkdirSync(authDir, { recursive: true });
+
+  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    logger,
+    printQRInTerminal: false,
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(state.keys, logger)
+    },
+    browser: ['MUFASER-X', 'Chrome', '1.0.0'],
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 60000,
+    keepAliveIntervalMs: 25000,
+    retryRequestDelayMs: 2000
+  });
+
+  account.sock = sock;
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async update => {
+    const { connection, qr, lastDisconnect } = update;
+
+    if (qr && mode === 'qr' && !account.sessionSent) {
+      try {
+        account.qrDataUrl = await QRCode.toDataURL(qr);
+        account.status = 'waiting_for_qr';
+      } catch (err) {
+        account.error = err.message;
+        account.status = 'error';
+      }
+    }
+
+    if (connection === 'connecting') {
+      if (!account.sessionSent) account.status = 'connecting';
+    }
+
+    if (connection === 'open') {
+      account.status = 'connected';
+      account.qrDataUrl = null;
+      account.pairingCode = null;
+
+      console.log('✅ WhatsApp connected: ' + phone);
+
+      await sendSessionAndStop(sock, phone, authDir);
+    }
+
+    if (connection === 'close' && !account.sessionSent) {
+      const error = lastDisconnect?.error;
+      const message = error?.message || 'Connection closed';
+
+      account.status = 'disconnected';
+      account.error = message;
+      account.sock = null;
+      account.isConnecting = false;
+
+      console.log('Connection closed:', message);
+    }
+  });
+
+  if (mode === 'pair') {
+    // Let the socket initialize before requesting the pairing code.
+    await waitFor(1500);
+
+    if (account.sock !== sock || account.sessionSent) {
+      throw new Error('Pairing process stopped before the code was generated.');
+    }
+
+    if (sock.authState?.creds?.registered) {
+      throw new Error(
+        'This phone already has saved credentials. Use a fresh session folder or remove its old session before pairing again.'
+      );
+    }
+
+    const code = await sock.requestPairingCode(phone);
+    account.pairingCode = code;
+    account.status = 'waiting_for_pairing';
+  }
+
+  return account;
+}
+
 // ============================================================
-// EXPRESS SERVER
+// WEB PAGES
 // ============================================================
-
-const app = express();
-
-app.use(express.json());
-app.use(express.urlencoded({
-  extended: true
-}));
-
-app.use(express.static(
-  path.join(__dirname, 'public')
-));
-
-app.get('/health', (req, res) => {
-  res.send('MUFASER-X Private Pairing Server Running');
-});
 
 app.get('/', (req, res) => {
-  res.sendFile(
-    path.join(__dirname, 'public', 'index.html')
-  );
+  const file = path.join(__dirname, 'public', 'index.html');
+
+  if (fs.existsSync(file)) {
+    return res.sendFile(file);
+  }
+
+  res.status(404).send('MUFASER-X pairing page not found: public/index.html');
 });
 
 app.get('/pair', (req, res) => {
-  res.sendFile(
-    path.join(__dirname, 'public', 'index.html')
-  );
+  const file = path.join(__dirname, 'public', 'index.html');
+
+  if (fs.existsSync(file)) {
+    return res.sendFile(file);
+  }
+
+  res.status(404).send('MUFASER-X pairing page not found: public/index.html');
 });
+
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    bot: 'MUFASER-X',
+    service: 'Pairing + QR + Session ID'
+  });
+});
+
+// ============================================================
+// PAIRING CODE
+// POST /api/pair  { "phone": "2567XXXXXXXX" }
+// ============================================================
+
+app.post('/api/pair', async (req, res) => {
+  try {
+    const phone = normalizePhone(req.body.phone);
+
+    if (!phone) {
+      return res.status(400).json({
+        success: false,
+        status: 'error',
+        error: 'Phone number is required.'
+      });
+    }
+
+    const result = await startConnection(phone, 'pair');
+
+    res.json({
+      success: true,
+      status: result.status,
+      phone: result.phone,
+      pairingCode: result.pairingCode,
+      message: 'Enter this pairing code in WhatsApp.'
+    });
+  } catch (err) {
+    account.error = err.message;
+    account.status = 'error';
+    account.isConnecting = false;
+
+    res.status(500).json({
+      success: false,
+      status: 'error',
+      error: err.message,
+      message: err.message
+    });
+  }
+});
+
+// ============================================================
+// QR CONNECTION
+// POST /api/start-qr  { "phone": "2567XXXXXXXX" }
+// ============================================================
+
+app.post('/api/start-qr', async (req, res) => {
+  try {
+    const phone = normalizePhone(req.body.phone);
+
+    if (!phone) {
+      return res.status(400).json({
+        success: false,
+        status: 'error',
+        error: 'Phone number is required.'
+      });
+    }
+
+    const result = await startConnection(phone, 'qr');
+
+    res.json({
+      success: true,
+      status: result.status,
+      phone: result.phone,
+      qrDataUrl: result.qrDataUrl,
+      qr: result.qrDataUrl,
+      message: 'Wait for the QR code to appear.'
+    });
+  } catch (err) {
+    account.error = err.message;
+    account.status = 'error';
+    account.isConnecting = false;
+
+    res.status(500).json({
+      success: false,
+      status: 'error',
+      error: err.message,
+      message: err.message
+    });
+  }
+});
+
+// ============================================================
+// GET QR IMAGE
+// GET /api/qr?phone=2567XXXXXXXX
+// ============================================================
+
+app.get('/api/qr', (req, res) => {
+  const phone = normalizePhone(req.query.phone);
+
+  if (phone && phone !== account.phone) {
+    return res.status(404).json({
+      success: false,
+      error: 'No QR session found for this phone.'
+    });
+  }
+
+  if (!account.qrDataUrl) {
+    return res.status(404).json({
+      success: false,
+      status: account.status,
+      error: account.error || 'QR code is not ready yet.'
+    });
+  }
+
+  res.json({
+    success: true,
+    status: account.status,
+    phone: account.phone,
+    qrDataUrl: account.qrDataUrl,
+    qr: account.qrDataUrl
+  });
+});
+
+// ============================================================
+// STATUS
+// GET /api/status
+// GET /api/status?phone=2567XXXXXXXX
+// ============================================================
 
 app.get('/api/status', (req, res) => {
   const phone = normalizePhone(req.query.phone);
 
-  if (!phone) {
+  if (phone && phone !== account.phone) {
     return res.json({
+      success: true,
       status: 'idle',
       connected: false,
+      phone,
       pairingCode: null,
       qrDataUrl: null,
-      phone: null
+      error: null
     });
   }
 
-  const account = accounts.get(phone);
-
-  if (!account) {
-    return res.json({
-      status: 'session_not_found',
-      connected: false,
-      pairingCode: null,
-      qrDataUrl: null,
-      phone
-    });
-  }
-
-  return res.json({
+  res.json({
+    success: true,
     status: account.status,
     connected: account.status === 'connected',
-    pairingCode: account.pairingCode || null,
-    qrDataUrl: account.qrDataUrl || null,
-    phone
-  });
-});
-
-app.post('/api/pair', async (req, res) => {
-  const clean = normalizePhone(req.body.phone);
-
-  if (!clean || clean.length < 7) {
-    return res.status(400).json({
-      success: false,
-      error: 'Valid number required'
-    });
-  }
-
-  const account = getAccount(clean);
-
-  if (account.status === 'connected') {
-    return res.status(400).json({
-      success: false,
-      error: 'Already connected'
-    });
-  }
-
-  if (
-    account.pairingCode &&
-    (
-      account.status === 'waiting_approval' ||
-      account.status === 'pairing_code_ready'
-    )
-  ) {
-    return res.json({
-      success: true,
-      phone: clean,
-      pairingCode: account.pairingCode,
-      status: 'waiting_approval'
-    });
-  }
-
-  if (account.isConnecting) {
-    const existingCode = await waitFor(
-      () => accounts.get(clean)?.pairingCode || null,
-      30000,
-      250
-    );
-
-    if (!existingCode) {
-      return res.status(408).json({
-        success: false,
-        error: 'Timeout'
-      });
-    }
-
-    return res.json({
-      success: true,
-      phone: clean,
-      pairingCode: existingCode,
-      status: 'waiting_approval'
-    });
-  }
-
-  account.pairingCode = null;
-  account.qrDataUrl = null;
-  account.status = 'generating_code';
-  account.stopAfterSession = false;
-
-  connect(clean).catch(() => {});
-
-  const code = await waitFor(
-    () => accounts.get(clean)?.pairingCode || null,
-    30000,
-    250
-  );
-
-  if (!code) {
-    return res.status(408).json({
-      success: false,
-      error: 'Timeout generating code'
-    });
-  }
-
-  return res.json({
-    success: true,
-    phone: clean,
-    pairingCode: code,
-    status: 'waiting_approval'
-  });
-});
-
-app.post('/api/start-qr', async (req, res) => {
-  const clean = normalizePhone(req.body.phone);
-
-  if (!clean || clean.length < 7) {
-    return res.status(400).json({
-      success: false,
-      error: 'Valid number required'
-    });
-  }
-
-  const account = getAccount(clean);
-
-  if (account.status === 'connected') {
-    return res.status(400).json({
-      success: false,
-      error: 'Already connected'
-    });
-  }
-
-  account.pairingCode = null;
-  account.qrDataUrl = null;
-  account.status = 'connecting';
-  account.stopAfterSession = false;
-
-  connect(clean).catch(() => {});
-
-  const qr = await waitFor(
-    () => accounts.get(clean)?.qrDataUrl || null,
-    15000,
-    300
-  );
-
-  if (!qr) {
-    return res.status(408).json({
-      success: false,
-      error: 'Timeout waiting QR'
-    });
-  }
-
-  return res.json({
-    success: true,
-    phone: clean,
-    qrDataUrl: qr,
-    status: 'qr_ready'
-  });
-});
-
-app.get('/api/qr', (req, res) => {
-  const phone = normalizePhone(req.query.phone);
-  const account = accounts.get(phone);
-
-  if (!account || !account.qrDataUrl) {
-    return res.status(404).json({
-      success: false,
-      error: 'No QR'
-    });
-  }
-
-  return res.json({
-    success: true,
-    phone,
+    phone: account.phone,
+    pairingCode: account.pairingCode,
     qrDataUrl: account.qrDataUrl,
-    status: account.status
+    qr: account.qrDataUrl,
+    error: account.error,
+    sessionSent: account.sessionSent
   });
 });
 
 // ============================================================
-// START SERVER
+// SERVER
 // ============================================================
 
-async function start() {
-  console.log(
-    '\nMUFASER-X PRIVATE SERVER — PAIRING + AUTO-FOLLOW\n'
-  );
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`
+╭══════════════════════════════════════╮
+┃          MUFASER-X PAIRING           ┃
+┃       WHATSAPP SESSION SERVER        ┃
+┃       ROMA-TECH 🇺🇬                  ┃
+╰══════════════════════════════════════╯
 
-  const sessionsDir = path.join(__dirname, 'sessions');
-
-  if (!fs.existsSync(sessionsDir)) {
-    fs.mkdirSync(sessionsDir, {
-      recursive: true
-    });
-  }
-
-  app.listen(config.port, () => {
-    console.log(
-      `[Server] Running on port ${config.port}`
-    );
-  });
-}
-
-process.on('uncaughtException', error => {
-  console.error('[Bot] Uncaught:', error);
+🌐 Port: ${PORT}
+📱 Pairing Code: Enabled
+📷 QR Code: Enabled
+🔐 Session ID: Enabled
+🛑 Stops after sending the session
+  `);
 });
-
-process.on('unhandledRejection', error => {
-  console.error('[Bot] Unhandled:', error);
-});
-
-start();
