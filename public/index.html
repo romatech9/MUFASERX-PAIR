@@ -142,6 +142,11 @@ h1 {
     box-shadow: 0 0 15px #00ff99;
 }
 
+.status-dot.session_ready {
+    background: #00ff99;
+    box-shadow: 0 0 15px #00ff99;
+}
+
 .status-dot.disconnected,
 .status-dot.failed {
     background: #ff4444;
@@ -263,6 +268,7 @@ input:focus {
     color: #00ff99;
 }
 
+/* FIX: Renamed from .connected, same style - now it does NOT block pairing */
 .connected {
     display: none;
     margin-top: 20px;
@@ -335,6 +341,24 @@ input:focus {
         <span id="statusText">Waiting to start...</span>
     </div>
 
+    <!-- FIX: This box now shows on top, pairing stays visible below -->
+    <div class="connected" id="connectedBox">
+
+        <h2 style="color:#00ff99;">
+            ✅ SESSION SENT
+        </h2>
+
+        <p style="margin-top:10px;color:#aaa;">
+            Check your WhatsApp for your Session ID.
+        </p>
+
+        <button class="btn" onclick="pairAgain()">
+            <i class="fa-solid fa-rotate"></i>
+            PAIR AGAIN - SAME NUMBER
+        </button>
+
+    </div>
+
     <div id="pairSection">
 
         <h3 style="margin-top:25px;">
@@ -389,7 +413,7 @@ input:focus {
             <h3>Your Pairing Code</h3>
 
             <div class="code" id="codeValue">
-                --------
+
             </div>
 
             <button class="copy-btn" onclick="copyCode()">
@@ -408,27 +432,6 @@ input:focus {
             </a>
 
         </div>
-
-    </div>
-
-    <div class="connected" id="connectedBox">
-
-        <h2 style="color:#00ff99;">
-            ✅ BOT CONNECTED
-        </h2>
-
-        <p style="margin-top:10px;color:#aaa;">
-            MUFASER-X is online and ready.
-        </p>
-
-        <p style="margin-top:10px;">
-            Type <b style="color:#00ff99">.menu</b> on WhatsApp
-        </p>
-
-        <a class="go-back" onclick="goBackToPair()">
-            <i class="fa-solid fa-arrow-left"></i>
-            GO BACK
-        </a>
 
     </div>
 
@@ -483,7 +486,6 @@ window.addEventListener("resize", () => {
     h = canvas.height = window.innerHeight;
 });
 
-
 const statusDot = document.getElementById("statusDot");
 const statusText = document.getElementById("statusText");
 
@@ -506,7 +508,6 @@ const musicBtn = document.getElementById("musicBtn");
 
 let pollInterval = null;
 let isMuted = false;
-
 
 /* MUSIC */
 
@@ -533,7 +534,6 @@ document.addEventListener("click", () => {
     }
 }, { once: true });
 
-
 /* STATUS */
 
 function updateStatus(status) {
@@ -542,6 +542,7 @@ function updateStatus(status) {
 
     const statusNames = {
         connected: "Connected Successfully ✅",
+        session_ready: "Session Sent ✅ - You can pair again",
         generating_code: "Generating pairing code...",
         waiting_approval: "Waiting for WhatsApp approval...",
         pairing_code_ready: "Pairing code generated",
@@ -559,7 +560,6 @@ function updateStatus(status) {
         statusNames[status] || status || "Waiting to start...";
 }
 
-
 /* ERROR */
 
 function showError(message) {
@@ -571,7 +571,6 @@ function hideError() {
     errorMsg.textContent = "";
     errorMsg.style.display = "none";
 }
-
 
 /* RESET */
 
@@ -593,7 +592,6 @@ function resetPairButton() {
         '<i class="fa-solid fa-key"></i> GET PAIRING CODE';
 }
 
-
 /* FORMAT CODE */
 
 function formatPairingCode(code) {
@@ -608,7 +606,6 @@ function formatPairingCode(code) {
         ? clean.match(/.{1,4}/g).join("-")
         : code;
 }
-
 
 /* COPY */
 
@@ -639,11 +636,40 @@ async function copyCode() {
     }
 }
 
+/* FIX: PAIR AGAIN - clears server, keeps same number, keeps pairing visible */
+async function pairAgain() {
+    const phone =
+        phoneInput.value.trim().replace(/\D/g, "");
+
+    if (phone.length < 7) {
+        return;
+    }
+
+    try {
+        await fetch("/api/clear", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ phone })
+        });
+    } catch {}
+
+    connectedBox.classList.remove("show");
+    hideBoxes();
+    resetQRButton();
+    resetPairButton();
+    updateStatus("waiting");
+    clearInterval(pollInterval);
+    codeValue.textContent = "--------";
+    qrImage.src = "";
+}
 
 /* QR PAIRING */
 
 async function startQR() {
     hideError();
+    connectedBox.classList.remove("show");
 
     const phone =
         phoneInput.value.trim().replace(/\D/g, "");
@@ -704,11 +730,11 @@ async function startQR() {
     }
 }
 
-
 /* PHONE PAIRING */
 
 async function requestPairing() {
     hideError();
+    connectedBox.classList.remove("show");
 
     const phone =
         phoneInput.value.trim().replace(/\D/g, "");
@@ -772,7 +798,6 @@ async function requestPairing() {
     }
 }
 
-
 /* POLLING */
 
 function startPolling() {
@@ -783,7 +808,6 @@ function startPolling() {
     pollInterval =
         setInterval(checkStatus, 2000);
 }
-
 
 async function checkStatus() {
     const phone =
@@ -807,13 +831,17 @@ async function checkStatus() {
 
         updateStatus(data.status);
 
-        if (data.connected === true) {
-            pairSection.style.display = "none";
+        /* FIX: REMOVED the block that hid pairSection */
+        /* OLD: pairSection.style.display = "none" - DELETED */
+        if (data.status === "session_ready" || data.status === "connected" || data.connected === true) {
             connectedBox.classList.add("show");
-
-            updateStatus("connected");
+            updateStatus("session_ready");
+            resetPairButton();
+            resetQRButton();
             clearInterval(pollInterval);
             return;
+        } else {
+            connectedBox.classList.remove("show");
         }
 
         if (data.pairingCode) {
@@ -835,8 +863,7 @@ async function checkStatus() {
     } catch {}
 }
 
-
-/* GO BACK */
+/* GO BACK - FIX: No longer clears phone number, keeps pairing visible */
 
 function goBackToPair() {
     connectedBox.classList.remove("show");
@@ -850,11 +877,9 @@ function goBackToPair() {
 
     clearInterval(pollInterval);
 
-    phoneInput.value = "";
     codeValue.textContent = "--------";
     qrImage.src = "";
 }
-
 
 /* PHONE INPUT */
 
@@ -864,7 +889,6 @@ phoneInput.addEventListener("keydown", event => {
         requestPairing();
     }
 });
-
 
 phoneInput.addEventListener("input", () => {
     clearInterval(pollInterval);
@@ -890,7 +914,6 @@ phoneInput.addEventListener("input", () => {
 
     checkStatus();
 });
-
 
 /* INITIAL STATUS */
 
@@ -918,11 +941,10 @@ async function initialize() {
 
         updateStatus(data.status);
 
-        if (data.connected === true) {
-            pairSection.style.display = "none";
+                /* FIX: REMOVED the block that hid pairSection on load */
+        if (data.status === "session_ready" || data.status === "connected" || data.connected === true) {
             connectedBox.classList.add("show");
-
-            updateStatus("connected");
+            updateStatus("session_ready");
             return;
         }
 
