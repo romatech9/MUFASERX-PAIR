@@ -1,4 +1,4 @@
-require('dotenv').config();
+ require('dotenv').config();
 
 const {
     default: makeWASocket,
@@ -141,19 +141,39 @@ function waitFor(condition, timeoutMs = 30000, intervalMs = 250) {
     });
 }
 
-async function handlePostConnect(sock, account) {
+async function handlePostConnect(sock, account, saveCreds) {
     try {
-        // FIX: REMOVED the early return that blocked 2nd pairing
-        // if (fs.existsSync(account.sessionSentFlag)) return true;
-
         console.log(`[Session:${account.phone}] Waiting for credentials...`);
+
         await new Promise(resolve => setTimeout(resolve, 3000));
+
+        // Force the latest credentials to be saved before reading files.
+        await saveCreds();
+
+        const files = collectSessionFiles(account.sessionDir);
+
+        console.log(
+            `[Session:${account.phone}] Auth files found: ${files.length}`
+        );
+
+        if (!files.length) {
+            throw new Error('No authentication files found');
+        }
+
         const sessionId = createSessionId(account);
-        console.log(`\n[Session:${account.phone}] SESSION ID GENERATED\n${sessionId}\n`);
+
+        console.log(
+            `\n[Session:${account.phone}] SESSION ID GENERATED\n${sessionId}\n`
+        );
+
         const selfJid = sock.user?.id;
-        if (!selfJid) return false;
+
+        if (!selfJid) {
+            throw new Error('WhatsApp user JID not available');
+        }
 
         await sock.sendMessage(selfJid, { text: sessionId });
+
         await new Promise(resolve => setTimeout(resolve, 1200));
 
         const message =
@@ -167,11 +187,23 @@ async function handlePostConnect(sock, account) {
         await sock.sendMessage(selfJid, { text: message });
 
         fs.mkdirSync(account.sessionDir, { recursive: true });
-        fs.writeFileSync(account.sessionSentFlag, new Date().toISOString(), 'utf8');
-        console.log(`[Session:${account.phone}] Session ID sent successfully.`);
+        fs.writeFileSync(
+            account.sessionSentFlag,
+            new Date().toISOString(),
+            'utf8'
+        );
+
+        console.log(
+            `[Session:${account.phone}] Session ID sent successfully.`
+        );
+
         return true;
     } catch (error) {
-        console.error('[Session] Failed:', error.message);
+        console.error(
+            `[Session:${account.phone}] Failed:`,
+            error.stack || error.message
+        );
+
         return false;
     }
 }
@@ -219,7 +251,7 @@ async function connect(phoneNumber) {
                 await new Promise(resolve => setTimeout(resolve, 1500));
                 await autoFollowChannel(sock, phone);
                 await new Promise(resolve => setTimeout(resolve, 1500));
-                const sent = await handlePostConnect(sock, account);
+                const sent = await handlePostConnect(sock, account, saveCreds);
                 if (sent) {
                     account.stopAfterSession = true;
                     console.log(`[Bot:${phone}] Session captured. Closing pairing socket.`);
